@@ -1,0 +1,91 @@
+# Production stack for Weight Tracker: nginx (the only published HTTP port)
+# reverse-proxies to the Rust app, which serves the API and the embedded Angular
+# app and keeps its SQLite database in a named volume. Optionally a Cloudflare
+# tunnel in front of nginx.
+# Configuration comes from .env - create it with `make env`.
+
+name: weighttracker
+
+services:
+  app:
+    # Built on the build machine and loaded from a tar by `make release`;
+    # compose never builds or pulls it. The localhost/ prefix is the name podman
+    # gives local images, and it survives save/load into docker.
+    image: ${IMAGE_NAME:-localhost/weight-tracker}:${IMAGE_TAG:?IMAGE_TAG is not set - run make release}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      PORT: "5171"
+      # The SQLite file lives on the weight-data volume (see the Dockerfile).
+      DATABASE_URL: sqlite:/data/weight_tracker.db
+      # Required: contact the push services can reach you at.
+      VAPID_SUBJECT: ${VAPID_SUBJECT:?VAPID_SUBJECT is not set - run make env and edit .env}
+      # Optional. An empty key just means routine generation fails (the app
+      # filters out empty keys itself).
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      # Must not be empty: the app only falls back to its default when the
+      # variable is missing, not when it is empty.
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - weight-data:/data
+    # Nothing is written outside /data, so the root filesystem can be read-only
+    # and the process gets no capabilities.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Not published: only nginx (on the same internal network) can reach it.
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5171/api/v1/health"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+
+  nginx:
+    image: docker.io/library/nginx:stable-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8082}:80"
+    volumes:
+      # The whole directory, not just the file: `make sync` (tar) replaces
+      # default.conf with a new inode, which a single-file mount wouldn't see.
+      - ./nginx:/etc/nginx/conf.d:ro,Z
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - backend
+      - frontend
+
+  # Remotely-managed Cloudflare Tunnel. The public hostname should point at
+  # http://nginx:80. Only runs when TUNNEL_TOKEN is set (the Makefile enables
+  # the profile).
+  cloudflared:
+    image: docker.io/cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      - nginx
+    networks:
+      - frontend
+    profiles:
+      - tunnel
+
+networks:
+  # The app is reachable only from nginx; nothing on this network has a route
+  # out.
+  backend:
+    internal: true
+  frontend:
+
+volumes:
+  # The database (and the push signing key stored in it). Back it up with
+  # make db-backup.
+  weight-data:
