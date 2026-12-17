@@ -37,8 +37,10 @@ services:
     security_opt:
       - no-new-privileges:true
     # Not published: only nginx (on the same internal network) can reach it.
+    # egress gives the app outbound access (Gemini); nginx is not on it.
     networks:
       - backend
+      - egress
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5171/api/v1/health"]
       interval: 10s
@@ -84,6 +86,8 @@ networks:
   backend:
     internal: true
   frontend:
+  # Outbound access for the app only (Gemini API). nginx is not attached.
+  egress:
 
 volumes:
   # The database (and the push signing key stored in it). Back it up with
